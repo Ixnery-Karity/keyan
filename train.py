@@ -160,7 +160,99 @@ def run_episode(
     }
 
 
-def generate_plots(train_log: dict, output_dir: str):
+def heuristic_actions(env, prev_a1: int) -> tuple:
+    """启发式策略: 选干扰最小频点 + 按SINR余量调功率"""
+    a0 = int(np.argmin(env.current_interference))
+    a1 = prev_a1
+    margin = env.snr_history[-1] - env.cfg.SINR_THRESHOLD_DB
+    if margin > 10.0:
+        a1 = max(0, a1 - 1)
+    elif margin < 3.0:
+        a1 = min(len(env.cfg.POWER_LEVELS) - 1, a1 + 1)
+    return a0, a1
+
+
+def run_policy_episode(env, policy: str, max_steps: int, agent0=None, agent1=None) -> dict:
+    """
+    用指定策略跑一个评估episode (不训练)
+
+    policy: "fixed" 固定频点+最大功率 | "random" 随机 |
+            "heuristic" 启发式 | "madqn" 训练好的智能体贪婪策略
+    """
+    obs0, obs1 = env.reset()
+    rewards, sinrs, conns, thrpts = [], [], [], []
+    a1_prev = len(env.cfg.POWER_LEVELS) // 2
+
+    if policy == "madqn":
+        eps0, eps1 = agent0.epsilon, agent1.epsilon
+        agent0.epsilon = agent1.epsilon = 0.0  # 纯贪婪评估
+
+    for _ in range(max_steps):
+        if policy == "fixed":
+            a0, a1 = 0, len(env.cfg.POWER_LEVELS) - 1
+        elif policy == "random":
+            a0 = random.randint(0, env.cfg.NUM_CHANNELS - 1)
+            a1 = random.randint(0, len(env.cfg.POWER_LEVELS) - 1)
+        elif policy == "heuristic":
+            a0, a1 = heuristic_actions(env, a1_prev)
+            a1_prev = a1
+        else:  # madqn
+            a0 = agent0.select_action(obs0)
+            a1 = agent1.select_action(obs1)
+
+        obs0, obs1, r, done, info = env.step(a0, a1)
+        rewards.append(r)
+        sinrs.append(info['sinr_db'])
+        conns.append(1.0 if info['is_connected'] else 0.0)
+        thrpts.append(info['throughput_mbps'])
+        if done:
+            break
+
+    if policy == "madqn":
+        agent0.epsilon, agent1.epsilon = eps0, eps1
+
+    return {
+        "avg_reward": float(np.mean(rewards)),
+        "avg_sinr": float(np.mean(sinrs)),
+        "connectivity_rate": float(np.mean(conns)),
+        "avg_throughput": float(np.mean(thrpts)),
+    }
+
+
+def evaluate_baselines(cfg, agent0, agent1, max_steps: int, eval_seeds=(101, 102, 103, 104, 105)) -> dict:
+    """
+    在相同的评估种子集上真实运行各基线策略 (替代原先硬编码的虚构数据)
+
+    Returns:
+        {policy_name: {"avg_reward": [...], "avg_sinr": [...], ...}}
+    """
+    policies = {
+        "固定策略": "fixed",
+        "随机策略": "random",
+        "启发式": "heuristic",
+        "MADQN(本文)": "madqn",
+    }
+    results = {name: {"avg_reward": [], "avg_sinr": [], "connectivity_rate": [], "avg_throughput": []}
+               for name in policies}
+
+    for seed in eval_seeds:
+        for name, pol in policies.items():
+            env = SatelliteCommEnv(cfg, seed=seed)
+            stats = run_policy_episode(env, pol, max_steps, agent0, agent1)
+            for k in results[name]:
+                results[name][k].append(stats[k])
+
+    print("\n===== 基线对比评估 (5个评估种子取均值) =====")
+    for name in policies:
+        r = results[name]
+        print(f"  {name:12s} | 奖励={np.mean(r['avg_reward']):.3f} | "
+              f"SINR={np.mean(r['avg_sinr']):.2f}dB | "
+              f"连通率={np.mean(r['connectivity_rate']):.1%} | "
+              f"吞吐={np.mean(r['avg_throughput']):.2f}Mbps")
+    return results
+
+
+def generate_plots(train_log: dict, output_dir: str, eval_results: dict = None):
     """生成训练可视化图表"""
     try:
         import matplotlib.pyplot as plt
@@ -259,42 +351,29 @@ def generate_plots(train_log: dict, output_dir: str):
     plt.close()
     print(f"图3已保存: fig3_epsilon_decay.png")
 
-    # 图4: 对比基线算法的柱状图
-    fig, axes = plt.subplots(1, 3, figsize=(12, 4))
+    # 图4: 基线对比柱状图 (真实评估数据, 含标准差误差棒)
+    if eval_results:
+        fig, axes = plt.subplots(1, 3, figsize=(12, 4))
+        methods = list(eval_results.keys())
+        colors = ['#CCCCCC', '#AAAAAA', '#888888', '#2196F3'][:len(methods)]
 
-    # 提取最终性能
-    final_reward = rewards[-1] if rewards else 0
-    final_sinr = sinr[-1] if sinr else 0
-    final_conn = connectivity[-1] if connectivity else 0
+        for ax_idx, (key, ylabel, title) in enumerate([
+            ('avg_reward', 'Reward', 'Average Reward'),
+            ('avg_sinr', 'SINR (dB)', 'Average SINR'),
+            ('connectivity_rate', 'Connectivity', 'Connectivity Rate'),
+        ]):
+            means = [np.mean(eval_results[m][key]) for m in methods]
+            stds = [np.std(eval_results[m][key]) for m in methods]
+            axes[ax_idx].bar(methods, means, yerr=stds, capsize=4, color=colors)
+            axes[ax_idx].set_ylabel(ylabel)
+            axes[ax_idx].set_title(title)
+            axes[ax_idx].tick_params(axis='x', rotation=45)
+            axes[ax_idx].grid(True, alpha=0.3, axis='y')
 
-    # 模拟基线算法性能 (简化模拟)
-    baselines = {
-        '固定跳频': [0.3, 0, 0.4],
-        '随机跳频': [0.2, -5, 0.3],
-        'DQN单智能体': [0.5, 5, 0.6],
-        'MADQN(无预训练)': [0.6, 10, 0.75],
-        'MADQN(本文)': [final_reward, final_sinr, final_conn],
-    }
-
-    methods = list(baselines.keys())
-    colors = ['#CCCCCC', '#AAAAAA', '#888888', '#666666', '#2196F3']
-
-    for ax_idx, (metric, ylabel, title) in enumerate([
-        ('奖励', 'Reward', 'Average Reward'),
-        ('SINR (dB)', 'SINR (dB)', 'Average SINR'),
-        ('连通率', 'Connectivity', 'Connectivity Rate'),
-    ]):
-        values = [baselines[m][ax_idx] for m in methods]
-        axes[ax_idx].bar(methods, values, color=colors)
-        axes[ax_idx].set_ylabel(ylabel)
-        axes[ax_idx].set_title(title)
-        axes[ax_idx].tick_params(axis='x', rotation=45)
-        axes[ax_idx].grid(True, alpha=0.3, axis='y')
-
-    plt.tight_layout()
-    plt.savefig(os.path.join(output_dir, 'fig4_baseline_comparison.png'), dpi=150, bbox_inches='tight')
-    plt.close()
-    print(f"图4已保存: fig4_baseline_comparison.png")
+        plt.tight_layout()
+        plt.savefig(os.path.join(output_dir, 'fig4_baseline_comparison.png'), dpi=150, bbox_inches='tight')
+        plt.close()
+        print(f"图4已保存: fig4_baseline_comparison.png (真实评估数据)")
 
 
 def train_main():
@@ -384,9 +463,19 @@ def train_main():
             agent0.save(os.path.join(output_dir, f"agent0_ep{ep}.npy"))
             agent1.save(os.path.join(output_dir, f"agent1_ep{ep}.npy"))
 
-    # ============ Phase 3: 生成图表 ============
-    print("\n[Phase 3] 生成可视化图表...")
-    generate_plots(train_log, output_dir)
+    # ============ Phase 3: 基线评估 + 生成图表 ============
+    print("\n[Phase 3] 加载最优模型并进行基线对比评估...")
+    agent0.load(os.path.join(output_dir, "best_agent0.npy"))
+    agent1.load(os.path.join(output_dir, "best_agent1.npy"))
+    eval_results = evaluate_baselines(cfg, agent0, agent1, tcfg["max_steps_per_episode"])
+
+    eval_path = os.path.join(output_dir, "baseline_evaluation.json")
+    with open(eval_path, "w", encoding="utf-8") as f:
+        json.dump(eval_results, f, ensure_ascii=False, indent=2)
+    print(f"基线评估结果已保存: {eval_path}")
+
+    print("\n生成可视化图表...")
+    generate_plots(train_log, output_dir, eval_results)
 
     # ============ Phase 4: 保存日志 ============
     total_time = time.time() - start_time

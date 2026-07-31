@@ -355,13 +355,18 @@ class MADQNAgent:
         print(f"[{self.name}] 模型已从 {path} 加载")
 
 
-# ========================= 数字孪生预训练模块 ==============================
+# ========================= 启发式预训练模块 ================================
 class DigitalTwinPretrainer:
     """
-    数字孪生预训练模块
+    启发式演示预训练模块 (heuristic warm-start)
 
-    在虚拟孪生环境中用启发式策略生成"较优"动作，
-    对智能体进行预热训练，加速收敛 (核心创新点)
+    在同一仿真环境中用启发式策略生成"较优"演示轨迹，
+    填充经验回放缓冲区并预热训练，加速正式训练收敛。
+
+    注意 (学术诚信): 若论文中使用"数字孪生"一词，需谨慎——
+    严格意义的数字孪生要求虚实映射与数据同步。本模块本质是
+    "基于启发式演示的经验预填充 (demonstration-based warm-start)"，
+    建议论文表述采用后者，或明确说明孪生环境即仿真环境本身。
     """
 
     def __init__(self, agent0: MADQNAgent, agent1: MADQNAgent, num_channels: int, num_power_levels: int):
@@ -372,14 +377,13 @@ class DigitalTwinPretrainer:
 
     def generate_synthetic_episode(self, env, num_steps: int = 100) -> dict:
         """
-        生成一条合成训练轨迹
+        生成一条启发式演示轨迹
 
-        策略: 使用启发式规则生成"较优"的动作
-        - Agent0: 选择SINR最高的频点
-        - Agent1: 选择满足SNR要求的最小功率
+        策略 (真实启发式，非随机):
+        - Agent0: 选择当前干扰功率最低的频点 (10%概率随机探索保持多样性)
+        - Agent1: 基于SINR余量调整功率——余量大则降功率省能耗，
+                  余量不足则升功率保链路
         """
-        from environment import SatelliteCommEnv, SystemConfig
-
         obs0, obs1 = env.reset()
 
         episode_data = {
@@ -388,13 +392,24 @@ class DigitalTwinPretrainer:
             "throughput": []
         }
 
-        for _ in range(num_steps):
-            # 启发式动作0: 基于信道质量选择最优频点
-            # 模拟：简单地选择随机频点作为启发式策略
-            a0 = random.randint(0, self.num_channels - 1)
+        # 功率档从中间档起步
+        a1 = self.num_power_levels // 2
 
-            # 启发式动作1: 选择中等功率
-            a1 = random.randint(1, self.num_power_levels - 2)
+        for _ in range(num_steps):
+            # 启发式动作0: 选干扰最小的频点 (读取环境缓存的干扰谱)
+            if random.random() < 0.1:
+                a0 = random.randint(0, self.num_channels - 1)
+            else:
+                a0 = int(np.argmin(env.current_interference))
+
+            # 启发式动作1: 按SINR余量增减功率档
+            if len(env.snr_history) > 0:
+                margin = env.snr_history[-1] - env.cfg.SINR_THRESHOLD_DB
+                if margin > 10.0:
+                    a1 = max(0, a1 - 1)
+                elif margin < 3.0:
+                    a1 = min(self.num_power_levels - 1, a1 + 1)
+                # 余量适中则保持当前档位
 
             next_obs0, next_obs1, r, done, info = env.step(a0, a1)
 

@@ -1,21 +1,34 @@
 """
 ================================================================================
 文件名: environment.py
-功能: 卫星通信抗干扰仿真环境
+功能: 卫星通信抗干扰仿真环境（v2 修复版）
 项目: 基于MADQN的卫星通信智能抗干扰方案
 ================================================================================
 
 场景描述:
-  - LEO卫星星座（3颗卫星作为空中接入点）
-  - 地面信关站（3个地面站）
-  - 智能体：跳频决策 + 功率控制
+  - LEO卫星星座（单轨道面 12 颗，准连续覆盖 + 自然切星事件）
+  - 地面信关站 1 个（位于轨道面内，简化二维几何）
+  - 智能体：Agent0 跳频决策(10频点) + Agent1 功率控制(5档)
   - 四类干扰：窄带、宽带、跟踪、欺骗
 
-卫星通信特点:
-  - Ka波段 (30 GHz) 上行链路
-  - LEO轨道高度 500-2000 km
-  - 雨衰、大气吸收等信道损耗
-  - 动态拓扑（卫星高速运动）
+v2 相对原版的修复（详见 README.md）:
+  1. 几何模型：原版卫星 z 恒为 0 → 仰角恒为 0 → 雨衰/大气恒取极端值。
+     现按轨道面二维几何严格计算：
+       d = sqrt(Re^2 + Rs^2 - 2*Re*Rs*cos(dθ))
+       sin(el) = (Rs*cos(dθ) - Re) / d
+  2. 链路预算口径统一：原版信号计路径损耗而干扰不计，且把全部频点的
+     干扰功率求和进 SINR（窄带接收机实际只受本信道干扰影响）。
+     现干扰以"到达接收机的功率"(JNR口径)建模，SINR 只计当前信道干扰。
+  3. 跟踪干扰：原版瞬时跟踪本时隙新信道（跳频永远无效）。
+     现跟踪上一时隙信道（1 时隙反应延迟），跳频策略可对抗。
+  4. 窄带干扰：原版每步重新随机目标频点（退化为随机干扰）。
+     现目标频点带驻留时间，可被学习规避。
+  5. 观测一致性：原版观测中重新随机生成干扰（智能体看到的不是真实
+     干扰谱）。现观测基于本时隙实际缓存的干扰谱（频谱感知）。
+  6. 覆盖性：原版 3 颗星单轨道面大部分时间无星可见。现 12 颗星准
+     连续覆盖，切星窗口出现低仰角衰落（保留高动态叙事）。
+  7. 随机性：干扰随机源跟随环境种子（多种子实验可复现）。
+  8. reset() 清空 history（原版跨 episode 累积导致统计污染）。
 """
 
 import numpy as np
@@ -26,45 +39,48 @@ class SystemConfig:
     """卫星通信系统全局参数配置"""
 
     # ============ 卫星轨道参数 (LEO) ============
-    NUM_SAT = 3                # 卫星数量
+    NUM_SAT = 12               # 单轨道面卫星数（30°间距 < 2×15°可见半弧 → 准连续覆盖）
     ORBIT_HEIGHT = 550.0       # 轨道高度 (km)，典型Starlink高度
     EARTH_RADIUS = 6371.0      # 地球半径 (km)
+    MIN_ELEVATION_DEG = 10.0   # 最低服务仰角（低于此视为不可见）
+    TIME_ACCEL = 10.0          # 仿真加速因子（1时隙推进10s轨道运动，保证每episode含数次切星）
 
     # ============ 地面站参数 ============
-    NUM_GS = 3                 # 地面信关站数量
+    NUM_GS = 1                 # 信关站数量（简化为单站；原版3站但仅使用第1个）
 
     # ============ 通信频段 (Ka波段) ============
-    CARRIER_FREQ = 30e9        # 载波频率 30 GHz (Ka波段)
-    BANDWIDTH = 20e6          # 信道带宽 20 MHz
+    CARRIER_FREQ = 30e9        # 载波频率 30 GHz (Ka波段上行)
+    BANDWIDTH = 20e6           # 信道带宽 20 MHz
     NUM_CHANNELS = 10          # 可用频点数量（跳频选择范围）
 
-    # ============ 功率参数 ============
-    MAX_POWER_DBM = 50.0       # 最大发射功率 dBm (100 W)
-    MIN_POWER_DBM = 10.0       # 最小发射功率 dBm (10 mW)
-    POWER_LEVELS = [10, 20, 30, 40, 50]  # 5档功率等级 (dBm)
+    # ============ 功率与天线参数 ============
+    POWER_LEVELS = [10, 20, 30, 40, 50]  # 5档发射功率 (dBm)
+    ANTENNA_GAIN_TOTAL_DB = 75.0         # 收发天线增益之和（信关站大口径+星载点波束）
 
     # ============ 噪声参数 ============
-    NOISE_POWER_DBM = -110.0   # 噪声功率 dBm (参考灵敏度)
-    NOISE_FIGURE_DB = 3.0     # 接收机噪声系数 dB
+    NOISE_POWER_DBM = -110.0   # 接收机噪声功率 (dBm)
 
-    # ============ 信道参数 ============
-    # 雨衰参数 (ITU-R P.838)
-    RAIN_RATE_MM_H = 10.0      # 降雨率 mm/h (中等雨量)
-    SPECIFIC_ATTENUATION = 5.0 # 雨衰比衰减 dB/km
-    CLOUD_ATTENUATION_DB = 3.0 # 云层附加衰减 dB
-
-    # 大气吸收 (氧分子、水蒸气)
-    ATMOSPHERE_ATTEN_DB = 0.5  # 大气吸收衰减 dB
+    # ============ 信道参数（雨衰/大气，简化ITU模型） ============
+    RAIN_HEIGHT_KM = 3.0             # 有效降雨层高度 (km)
+    SPECIFIC_ATTEN_DB_KM = 1.0       # Ka波段中雨(10mm/h)比衰减 (dB/km)
+    MAX_RAIN_ATTEN_DB = 30.0         # 雨衰上限
+    ATMOSPHERE_ZENITH_DB = 0.5       # 天顶方向大气吸收 (dB)
+    MAX_ATMOSPHERE_DB = 5.0          # 大气吸收上限
 
     # ============ 时间参数 ============
-    TIME_SLOT = 1.0           # 时隙长度 (秒)
+    TIME_SLOT = 1.0            # 时隙长度 (秒)
     MAX_STEPS = 200            # 每episode最大步数
 
-    # ============ 干扰参数 ============
+    # ============ 干扰参数（接收机处功率口径） ============
     JAMMING_TYPES = ['narrowband', 'broadband', 'tracking', 'spoofing']
-    JAM_POWER_DBM = 30.0       # 干扰机功率 dBm
+    JAM_RX_BASE_DBM = -85.0    # 干扰到达接收机的基准功率（JNR = 25 dB）
+    NARROWBAND_DWELL_STEPS = 20  # 窄带干扰目标频点驻留时隙数
+    TRACKING_SUCCESS_PROB = 0.8  # 跟踪干扰命中上一时隙信道的概率
+    JAM_TYPE_SWITCH_STEPS = 50   # 每隔多少步可能切换干扰类型
+    JAM_TYPE_SWITCH_PROB = 0.5   # 到期后切换的概率
 
-    # ============ 奖励权重 ============
+    # ============ 解调与奖励 ============
+    SINR_THRESHOLD_DB = 5.0    # 解调门限
     WEIGHT_CONNECTIVITY = 0.5  # 连通率权重
     WEIGHT_THROUGHPUT = 0.3    # 吞吐量权重
     WEIGHT_ENERGY = 0.2        # 能效权重
@@ -73,259 +89,150 @@ class SystemConfig:
 # =============================== 信道模型 ===================================
 class SatelliteChannelModel:
     """
-    卫星通信信道模型
-
-    包含:
-    - 自由空间路径损耗 (FSPL)
-    - 雨衰 (Rain Attenuation)
-    - 大气吸收 (Atmospheric Absorption)
-    - 电离层闪烁 (Ionospheric Scintillation)
-    - 多普勒频移 (Doppler Shift)
+    卫星通信信道模型:
+    - 轨道面二维几何（仰角/斜距）
+    - 自由空间路径损耗 FSPL
+    - 雨衰（有效雨层高度/sin(el)）
+    - 大气吸收（天顶值/sin(el)）
+    - SINR 与 Shannon 容量
     """
 
     def __init__(self, cfg: SystemConfig):
         self.cfg = cfg
-        # 光速 (m/s)
-        self.c = 3e8
+        self.c = 3e8  # 光速 (m/s)
+
+    def elevation_and_distance(self, delta_angle_rad: float) -> tuple:
+        """
+        由卫星与地面站的地心夹角计算仰角与斜距（轨道面二维几何）
+
+        Args:
+            delta_angle_rad: 卫星-地心-地面站夹角 (rad)
+
+        Returns:
+            (elevation_deg, distance_km)
+        """
+        re = self.cfg.EARTH_RADIUS
+        rs = re + self.cfg.ORBIT_HEIGHT
+        cos_d = np.cos(delta_angle_rad)
+        distance_km = np.sqrt(re**2 + rs**2 - 2 * re * rs * cos_d)
+        sin_el = (rs * cos_d - re) / max(distance_km, 1e-6)
+        elevation_deg = np.degrees(np.arcsin(np.clip(sin_el, -1.0, 1.0)))
+        return float(elevation_deg), float(distance_km)
 
     def compute_free_space_path_loss(self, distance_km: float) -> float:
-        """
-        计算自由空间路径损耗 (dB)
-
-        FSPL(dB) = 20log10(4πd/λ) = 20log10(d) + 20log10(f) + 92.45
-
-        Args:
-            distance_km: 传播距离 (km)
-
-        Returns:
-            fspl_db: 自由空间路径损耗 (dB)
-        """
-        # 公式: FSPL = 20*log10(4*pi*d/lambda)
-        # 其中 d = distance_km * 1000 (转为米)
-        # lambda = c / f
-        d_m = distance_km * 1000
-        wavelength_m = self.c / self.cfg.CARRIER_FREQ
-        fspl_db = 20 * np.log10(4 * np.pi * d_m / wavelength_m)
-        return fspl_db
+        """FSPL(dB) = 92.45 + 20log10(f_GHz) + 20log10(d_km)"""
+        f_ghz = self.cfg.CARRIER_FREQ / 1e9
+        return 92.45 + 20 * np.log10(f_ghz) + 20 * np.log10(max(distance_km, 1e-3))
 
     def compute_rain_attenuation(self, elevation_deg: float) -> float:
-        """
-        计算雨衰 (dB)
-
-        基于ITU-R P.838建议书，雨衰与仰角和降雨率相关
-
-        Args:
-            elevation_deg: 卫星仰角 (degrees)
-
-        Returns:
-            rain_atten_db: 雨衰 (dB)
-        """
-        # 有效路径长度因子
-        # 对于Ka波段，中等降雨率(10mm/h)，仰角30-60度
-        if elevation_deg <= 0:
-            return 50.0  # 极端情况
-
-        # 简化雨衰模型 (与仰角成反比，与降雨率成正比)
-        path_length_km = self.cfg.ORBIT_HEIGHT / np.sin(np.radians(elevation_deg))
-        rain_atten_db = self.cfg.SPECIFIC_ATTENUATION * path_length_km / 1000  # 归一化
-
-        # 仰角越低，路径越长，衰减越大
-        elevation_factor = 1.0 / np.sin(np.radians(max(elevation_deg, 5)))
-        rain_atten_db *= elevation_factor
-
-        # Ka波段雨衰可达20dB/km，这里做简化处理
-        return min(rain_atten_db, 30.0)  # 限制最大30dB
+        """雨衰 = 比衰减 × 有效雨层斜路径长度（仰角越低路径越长）"""
+        el = max(elevation_deg, 1.0)
+        path_km = self.cfg.RAIN_HEIGHT_KM / np.sin(np.radians(el))
+        return float(min(self.cfg.SPECIFIC_ATTEN_DB_KM * path_km, self.cfg.MAX_RAIN_ATTEN_DB))
 
     def compute_atmospheric_attenuation(self, elevation_deg: float) -> float:
-        """
-        计算大气吸收衰减 (dB)
+        """大气吸收 = 天顶值 / sin(仰角)"""
+        el = max(elevation_deg, 1.0)
+        atten = self.cfg.ATMOSPHERE_ZENITH_DB / np.sin(np.radians(el))
+        return float(min(atten, self.cfg.MAX_ATMOSPHERE_DB))
 
-        Ka波段主要受氧分子和水蒸气吸收影响
-        """
-        if elevation_deg <= 0:
-            return 20.0
-
-        # 大气吸收与路径长度相关
-        path_factor = 1.0 / np.sin(np.radians(max(elevation_deg, 5)))
-        atten_db = self.cfg.ATMOSPHERE_ATTEN_DB * path_factor
-
-        return min(atten_db, 5.0)
-
-    def compute_total_path_loss(self, sat_pos: np.ndarray, gs_pos: np.ndarray) -> dict:
-        """
-        计算总路径损耗及分解
-
-        Args:
-            sat_pos: 卫星位置 [x, y, z] km (地心坐标系)
-            gs_pos: 地面站位置 [x, y] km (地表坐标)
-
-        Returns:
-            loss_info: 包含各分量和总损耗的字典
-        """
-        # 计算距离
-        # 简化：假设地面站在地心坐标系原点附近
-        dx = sat_pos[0] - gs_pos[0]
-        dy = sat_pos[1] - gs_pos[1]
-        dz = sat_pos[2]
-        distance_km = np.sqrt(dx**2 + dy**2 + dz**2)
-
-        # 计算仰角
-        # 简化：asin((R+h)/d * sin(arcsin(d/R) - ...))
-        # 这里用简化公式
-        elevation_rad = np.arcsin(dz / distance_km)
-        elevation_deg = np.degrees(elevation_rad)
-
-        # 自由空间路径损耗
+    def compute_total_path_loss(self, elevation_deg: float, distance_km: float) -> dict:
+        """总路径损耗及分量"""
         fspl = self.compute_free_space_path_loss(distance_km)
-
-        # 雨衰
         rain = self.compute_rain_attenuation(elevation_deg)
-
-        # 大气吸收
         atm = self.compute_atmospheric_attenuation(elevation_deg)
-
-        # 总损耗
-        total_loss = fspl + rain + atm
-
         return {
             'distance_km': distance_km,
             'elevation_deg': elevation_deg,
             'fspl_db': fspl,
             'rain_db': rain,
             'atm_db': atm,
-            'total_loss_db': total_loss,
+            'total_loss_db': fspl + rain + atm,
         }
 
-    def compute_sinr(
-        self,
-        signal_power_dbm: float,
-        interference_power_dbm: float,
-        total_loss_db: float,
-    ) -> float:
+    def compute_sinr(self, tx_power_dbm: float, jam_rx_dbm: float, total_loss_db: float) -> float:
         """
-        计算SINR (dB)
-
-        Args:
-            signal_power_dbm: 信号发射功率 (dBm)
-            interference_power_dbm: 干扰功率 (dBm)
-            total_loss_db: 总路径损耗 (dB)
-
-        Returns:
-            sinr_db: 信干噪比 (dB)
+        SINR (dB)。口径统一为接收机处功率：
+          rx_signal = Ptx + G_total − L_total
+          SINR = rx_signal − 10log10(P_jam_rx + P_noise)（线性域相加）
         """
-        # 接收信号功率 = 发射功率 - 路径损耗
-        rx_signal_dbm = signal_power_dbm - total_loss_db
-
-        # 干扰功率（已经考虑了传播损耗）
-        interference_dbm = interference_power_dbm
-
-        # 噪声功率
-        noise_dbm = self.cfg.NOISE_POWER_DBM
-
-        # SINR计算
-        signal_linear = 10 ** (rx_signal_dbm / 10)
-        interference_linear = 10 ** (interference_dbm / 10)
-        noise_linear = 10 ** (noise_dbm / 10)
-
-        sinr_linear = signal_linear / (interference_linear + noise_linear + 1e-12)
-        sinr_db = 10 * np.log10(sinr_linear + 1e-12)
-
-        return sinr_db
+        rx_signal_dbm = tx_power_dbm + self.cfg.ANTENNA_GAIN_TOTAL_DB - total_loss_db
+        jam_linear = 10 ** (jam_rx_dbm / 10)
+        noise_linear = 10 ** (self.cfg.NOISE_POWER_DBM / 10)
+        sinr_db = rx_signal_dbm - 10 * np.log10(jam_linear + noise_linear + 1e-20)
+        return float(sinr_db)
 
     def compute_capacity(self, sinr_db: float) -> float:
-        """
-        Shannon信道容量 (Mbps)
-
-        C = B * log2(1 + SINR)
-        """
-        sinr_linear = max(10 ** (sinr_db / 10), 1e-6)
-        capacity_bps = self.cfg.BANDWIDTH * np.log2(1 + sinr_linear)
-        return capacity_bps / 1e6  # Mbps
+        """Shannon容量 C = B*log2(1+SINR)，返回 Mbps"""
+        sinr_linear = max(10 ** (sinr_db / 10), 0.0)
+        return float(self.cfg.BANDWIDTH * np.log2(1 + sinr_linear) / 1e6)
 
 
 # =============================== 干扰模型 ===================================
 class JammingModel:
     """
-    干扰模型
-
-    四类干扰:
-    1. 窄带干扰 (Narrowband): 针对特定频点
-    2. 宽带干扰 (Broadband): 覆盖整个跳频带宽
-    3. 跟踪干扰 (Tracking): 跟随当前使用的频点
-    4. 欺骗干扰 (Spoofing): 注入虚假信号
+    干扰模型（接收机处功率口径，dBm）:
+    1. 窄带干扰: 集中功率打一个频点（带驻留时间）+ 邻道泄漏
+    2. 宽带干扰: 功率摊薄覆盖全部频点（基准−13dB ≈ 1/20 功率密度）
+    3. 跟踪干扰: 以一定概率命中"上一时隙"使用的频点（1时隙反应延迟）
+    4. 欺骗干扰: 低功率全频段近似（注：真实欺骗主要影响信令层，
+       此处仅近似其对SINR的影响，属于模型局限，论文中需说明）
     """
 
-    def __init__(self, cfg: SystemConfig):
-        self.cfg = cfg
-        self.rng = np.random.RandomState(42)
+    NOISE_FLOOR_DBM = -150.0   # 无干扰频点的谱底
 
-    def generate_interference(
-        self,
-        jam_type: str,
-        current_channel: int,
-        power_level: int,
-    ) -> np.ndarray:
+    def __init__(self, cfg: SystemConfig, rng: np.random.RandomState):
+        self.cfg = cfg
+        self.rng = rng  # 跟随环境种子，保证可复现
+        self.narrowband_target = int(self.rng.randint(0, cfg.NUM_CHANNELS))
+        self.narrowband_dwell = 0
+
+    def on_jam_type_change(self):
+        """干扰类型切换时重置窄带目标"""
+        self.narrowband_target = int(self.rng.randint(0, self.cfg.NUM_CHANNELS))
+        self.narrowband_dwell = 0
+
+    def generate_interference(self, jam_type: str, prev_channel: int) -> np.ndarray:
         """
-        生成干扰功率谱
+        生成本时隙各频点到达接收机的干扰功率 (dBm) [NUM_CHANNELS]
 
         Args:
             jam_type: 干扰类型
-            current_channel: 当前使用的信道索引
-            power_level: 当前功率等级 (0-4)
-
-        Returns:
-            interference_dbm: 每个频点的干扰功率 (dBm) [NUM_CHANNELS]
+            prev_channel: 上一时隙使用的信道（跟踪干扰只能观测到它）
         """
-        num_channels = self.cfg.NUM_CHANNELS
-        base_power = self.cfg.JAM_POWER_DBM
-
-        # 初始化为噪声底
-        interference = np.full(num_channels, -150.0)  # 无干扰时为噪声水平
+        n = self.cfg.NUM_CHANNELS
+        base = self.cfg.JAM_RX_BASE_DBM
+        interference = np.full(n, self.NOISE_FLOOR_DBM, dtype=np.float64)
 
         if jam_type == 'narrowband':
-            # 窄带干扰：只干扰一个或几个相邻频点
-            target_ch = self.rng.randint(0, num_channels)
-            interference[target_ch] = base_power + self.rng.uniform(-5, 5)
-            # 可能干扰相邻频点
-            if target_ch > 0:
-                interference[target_ch - 1] = base_power - 10 + self.rng.uniform(-3, 3)
-            if target_ch < num_channels - 1:
-                interference[target_ch + 1] = base_power - 10 + self.rng.uniform(-3, 3)
+            # 目标频点驻留一段时间后再切换（可被学习规避）
+            self.narrowband_dwell += 1
+            if self.narrowband_dwell >= self.cfg.NARROWBAND_DWELL_STEPS:
+                self.narrowband_target = int(self.rng.randint(0, n))
+                self.narrowband_dwell = 0
+            t = self.narrowband_target
+            interference[t] = base + self.rng.uniform(-2, 2)
+            if t > 0:
+                interference[t - 1] = base - 10 + self.rng.uniform(-2, 2)
+            if t < n - 1:
+                interference[t + 1] = base - 10 + self.rng.uniform(-2, 2)
 
         elif jam_type == 'broadband':
-            # 宽带干扰：所有频点都有干扰
-            interference[:] = base_power - 20 + self.rng.uniform(-5, 5)
+            # 总功率摊薄到全带宽
+            interference[:] = base - 13 + self.rng.uniform(-2, 2, size=n)
 
         elif jam_type == 'tracking':
-            # 跟踪干扰：跟随当前使用的信道
-            interference[current_channel] = base_power + 5 + self.rng.uniform(-3, 3)
-            # 跟踪干扰器有一定的反应延迟，所以有一定概率跟踪错误
-            if self.rng.random() < 0.2:
-                # 20%概率跟踪错误（上一步的信道）
-                wrong_ch = (current_channel + self.rng.randint(1, num_channels)) % num_channels
-                interference[wrong_ch] = base_power - 5 + self.rng.uniform(-5, 5)
+            # 只知道上一时隙的信道，且有反应延迟/失误概率
+            if self.rng.random() < self.cfg.TRACKING_SUCCESS_PROB:
+                interference[prev_channel] = base + 8 + self.rng.uniform(-2, 2)
+            else:
+                wrong = int((prev_channel + self.rng.randint(1, n)) % n)
+                interference[wrong] = base - 5 + self.rng.uniform(-3, 3)
 
         elif jam_type == 'spoofing':
-            # 欺骗干扰：所有频点都有低功率干扰（模拟合法信号）
-            interference[:] = base_power - 15 + self.rng.uniform(-10, 0)
-
-        else:
-            # 无干扰
-            pass
+            interference[:] = base - 15 + self.rng.uniform(-5, 0, size=n)
 
         return interference
-
-    def get_total_interference_power(self, interference_dbm: np.ndarray) -> float:
-        """
-        计算总干扰功率
-
-        Returns:
-            total_interference_dbm: 总干扰功率 (dBm)
-        """
-        # 线性叠加干扰功率
-        interference_linear = np.sum(10 ** (interference_dbm / 10))
-        total_interference_dbm = 10 * np.log10(interference_linear + 1e-12)
-        return total_interference_dbm
 
 
 # =============================== 仿真环境 ===================================
@@ -333,119 +240,71 @@ class SatelliteCommEnv:
     """
     卫星通信抗干扰仿真环境
 
-    描述:
-    - LEO卫星星座（3颗）作为空中接入点
-    - 地面信关站（3个）作为通信终端
-    - 智能体控制跳频选择和功率分配
-    - 四类干扰环境
-
-    智能体:
-    - Agent 0: 跳频决策（选择最优频点）
-    - Agent 1: 功率控制（选择功率等级）
-
-    奖励:
-    - 连通率：SINR > 门限的时间比例
-    - 吞吐量：有效数据速率
-    - 能效：吞吐量/功率消耗
+    - Agent 0: 跳频决策（10 频点）
+    - Agent 1: 功率控制（5 档）
+    - 服务卫星按最高仰角选择；无星过顶（仰角<门限）时为覆盖中断
+    - 奖励 = 0.5*连通 + 0.3*归一化吞吐 − 0.2*功率惩罚
     """
 
     def __init__(self, cfg: SystemConfig = None, seed: int = 42):
         self.cfg = cfg or SystemConfig()
-        self.channel_model = SatelliteChannelModel(self.cfg)
-        self.jamming_model = JammingModel(self.cfg)
         self.rng = np.random.RandomState(seed)
+        self.channel_model = SatelliteChannelModel(self.cfg)
+        self.jamming_model = JammingModel(self.cfg, self.rng)
 
         self.step_count = 0
         self.current_jam_type = None
         self.jam_change_counter = 0
 
-        self.history = {
-            'sinr': [],
-            'throughput': [],
-            'connectivity': [],
-            'reward': [],
-            'channel': [],
-            'power': [],
-        }
-
         self.reset()
 
+    # ---------------------------- 核心接口 ----------------------------
     def reset(self) -> tuple:
         """重置环境，返回 (obs_agent0, obs_agent1)"""
         self.step_count = 0
+        self.jam_change_counter = 0
 
-        # ============ 初始化卫星位置 ============
-        # 简化的LEO轨道模型：卫星在固定轨道上匀速运动
-        # 使用轨道角表示位置
-        self.sat_angles = np.array([0, 2*np.pi/3, 4*np.pi/3])  # 均匀分布
-        self.sat_orbit_radius = self.cfg.EARTH_RADIUS + self.cfg.ORBIT_HEIGHT  # km
+        # 卫星初始相位：均匀分布 + 随机整体偏移
+        offset = self.rng.uniform(0, 2 * np.pi / self.cfg.NUM_SAT)
+        self.sat_angles = np.array(
+            [offset + 2 * np.pi * i / self.cfg.NUM_SAT for i in range(self.cfg.NUM_SAT)]
+        )
+        self.gs_angle = 0.0  # 地面站位于轨道面角度0处
 
-        # 计算卫星位置 (简化：假设在xy平面轨道上)
-        self.sat_positions = np.zeros((self.cfg.NUM_SAT, 3), dtype=np.float32)
-        for i, angle in enumerate(self.sat_angles):
-            self.sat_positions[i] = [
-                self.sat_orbit_radius * np.cos(angle),
-                self.sat_orbit_radius * np.sin(angle),
-                0  # z坐标简化处理
-            ]
-
-        # ============ 初始化地面站位置 ============
-        # 地面站分布在地球表面（简化为平面分布）
-        gs_angles = np.array([np.pi/6, np.pi/2, 5*np.pi/6])
-        gs_radius = self.cfg.EARTH_RADIUS  # 地球半径
-        self.gs_positions = np.zeros((self.cfg.NUM_GS, 2), dtype=np.float32)
-        for i, angle in enumerate(gs_angles):
-            self.gs_positions[i] = [
-                gs_radius * np.cos(angle) - gs_radius * 0.8,
-                gs_radius * np.sin(angle)
-            ]
-
-        # ============ 初始化通信参数 ============
-        self.current_channel = 0  # 当前使用的信道
-        self.current_power_level = 4  # 当前功率等级（中等）
+        # 通信参数
+        self.current_channel = 0
+        self.prev_channel = 0
+        self.current_power_level = 2  # 中档 30dBm
         self.current_power_dbm = self.cfg.POWER_LEVELS[self.current_power_level]
 
-        # ============ 初始化干扰环境 ============
-        self._set_new_jamming()
+        # 干扰环境
+        self.current_jam_type = self.rng.choice(self.cfg.JAMMING_TYPES)
+        self.jamming_model.on_jam_type_change()
+        self.current_interference = self.jamming_model.generate_interference(
+            self.current_jam_type, self.prev_channel
+        )
 
-        # ============ 初始化历史记录 ============
-        self.snr_history = np.zeros(10, dtype=np.float32)  # SINR历史
-        self.channel_history = np.zeros(10, dtype=np.int32)  # 信道选择历史
-        self.power_history = np.zeros(10, dtype=np.float32)  # 功率历史
+        # 链路状态
+        self._update_link_state()
+
+        # 历史记录（v2: 每episode清空）
+        self.snr_history = np.zeros(10, dtype=np.float32)
+        self.channel_history = np.zeros(10, dtype=np.int32)
+        self.power_history = np.full(10, 30.0, dtype=np.float32)
+        self.history = {k: [] for k in
+                        ['sinr', 'throughput', 'connectivity', 'reward', 'channel', 'power']}
+        self.handover_count = 0
+        self._last_serving_sat = self.serving_sat
 
         return self._get_obs_agent0(), self._get_obs_agent1()
-
-    def _set_new_jamming(self):
-        """设置新的干扰模式"""
-        # 按一定概率切换干扰类型
-        if self.rng.random() < 0.1:  # 10%概率切换
-            self.current_jam_type = self.rng.choice(self.cfg.JAMMING_TYPES)
-        else:
-            if self.current_jam_type is None:
-                self.current_jam_type = self.rng.choice(self.cfg.JAMMING_TYPES)
-
-    def _update_satellite_positions(self):
-        """更新卫星位置（模拟轨道运动）"""
-        # 角速度：LEO卫星约90分钟一圈
-        # 每个时隙(1秒)移动的角度
-        orbital_period_s = 5400  # 90分钟 = 5400秒
-        angular_velocity = 2 * np.pi / orbital_period_s
-
-        for i in range(self.cfg.NUM_SAT):
-            self.sat_angles[i] += angular_velocity * self.cfg.TIME_SLOT
-            self.sat_angles[i] %= (2 * np.pi)
-
-            # 更新位置
-            self.sat_positions[i, 0] = self.sat_orbit_radius * np.cos(self.sat_angles[i])
-            self.sat_positions[i, 1] = self.sat_orbit_radius * np.sin(self.sat_angles[i])
 
     def step(self, action_agent0: int, action_agent1: int) -> tuple:
         """
         执行一步仿真
 
         Args:
-            action_agent0: 跳频动作 (0-9，选择信道索引)
-            action_agent1: 功率控制动作 (0-4，选择功率等级索引)
+            action_agent0: 跳频动作 (0-9)
+            action_agent1: 功率动作 (0-4)
 
         Returns:
             (obs0, obs1, reward, done, info)
@@ -453,56 +312,54 @@ class SatelliteCommEnv:
         # ---- 解析动作 ----
         new_channel = int(action_agent0) % self.cfg.NUM_CHANNELS
         new_power_level = int(action_agent1) % len(self.cfg.POWER_LEVELS)
-        new_power_dbm = self.cfg.POWER_LEVELS[new_power_level]
-
-        # ---- 更新通信参数 ----
         self.current_channel = new_channel
         self.current_power_level = new_power_level
-        self.current_power_dbm = new_power_dbm
+        self.current_power_dbm = self.cfg.POWER_LEVELS[new_power_level]
 
-        # ---- 更新卫星位置 ----
+        # ---- 轨道运动与切星 ----
         self._update_satellite_positions()
+        self._update_link_state()
+        if self.serving_sat != self._last_serving_sat and self.in_coverage:
+            self.handover_count += 1
+            self._last_serving_sat = self.serving_sat
 
-        # ---- 动态更新干扰 ----
+        # ---- 干扰类型演化 ----
         self.jam_change_counter += 1
-        if self.jam_change_counter >= 50:  # 每50步可能切换干扰类型
-            self._set_new_jamming()
+        if self.jam_change_counter >= self.cfg.JAM_TYPE_SWITCH_STEPS:
             self.jam_change_counter = 0
+            if self.rng.random() < self.cfg.JAM_TYPE_SWITCH_PROB:
+                self.current_jam_type = self.rng.choice(self.cfg.JAMMING_TYPES)
+                self.jamming_model.on_jam_type_change()
 
-        # ---- 生成干扰 ----
-        interference_dbm = self.jamming_model.generate_interference(
-            self.current_jam_type,
-            self.current_channel,
-            self.current_power_level,
-        )
-        total_interference_dbm = self.jamming_model.get_total_interference_power(interference_dbm)
-
-        # ---- 计算信道质量 ----
-        # 选择服务卫星（最近的）
-        serving_sat = 0
-        min_dist = float('inf')
-        for sat_idx in range(self.cfg.NUM_SAT):
-            dx = self.sat_positions[sat_idx, 0] - self.gs_positions[0, 0]
-            dy = self.sat_positions[sat_idx, 1] - self.gs_positions[0, 1]
-            dz = self.sat_positions[sat_idx, 2]
-            dist = np.sqrt(dx**2 + dy**2 + dz**2)
-            if dist < min_dist:
-                min_dist = dist
-                serving_sat = sat_idx
-
-        # 计算路径损耗
-        sat_pos = self.sat_positions[serving_sat]
-        gs_pos = self.gs_positions[0]  # 假设第一个地面站
-        loss_info = self.channel_model.compute_total_path_loss(sat_pos, gs_pos)
-
-        # 计算SINR
-        sinr_db = self.channel_model.compute_sinr(
-            self.current_power_dbm,
-            total_interference_dbm,
-            loss_info['total_loss_db'],
+        # ---- 生成本时隙干扰谱（跟踪干扰只知上一时隙信道）----
+        self.current_interference = self.jamming_model.generate_interference(
+            self.current_jam_type, self.prev_channel
         )
 
-        # 更新历史
+        # ---- 计算 SINR（只计当前信道干扰）----
+        if self.in_coverage:
+            jam_on_channel = float(self.current_interference[self.current_channel])
+            sinr_db = self.channel_model.compute_sinr(
+                self.current_power_dbm, jam_on_channel, self.loss_info['total_loss_db']
+            )
+        else:
+            sinr_db = -50.0  # 覆盖中断
+
+        # ---- 性能指标 ----
+        is_connected = sinr_db > self.cfg.SINR_THRESHOLD_DB
+        throughput_mbps = self.channel_model.compute_capacity(sinr_db) if is_connected else 0.0
+
+        # ---- 奖励 ----
+        connectivity_reward = 1.0 if is_connected else 0.0
+        throughput_reward = min(throughput_mbps / 200.0, 1.0)  # 归一化（20MHz Ka链路上限量级）
+        energy_penalty = self.current_power_level / (len(self.cfg.POWER_LEVELS) - 1)
+        total_reward = (
+            self.cfg.WEIGHT_CONNECTIVITY * connectivity_reward
+            + self.cfg.WEIGHT_THROUGHPUT * throughput_reward
+            - self.cfg.WEIGHT_ENERGY * energy_penalty
+        )
+
+        # ---- 滑窗历史 ----
         self.snr_history = np.roll(self.snr_history, -1)
         self.snr_history[-1] = sinr_db
         self.channel_history = np.roll(self.channel_history, -1)
@@ -510,40 +367,19 @@ class SatelliteCommEnv:
         self.power_history = np.roll(self.power_history, -1)
         self.power_history[-1] = self.current_power_dbm
 
-        # ---- 计算性能指标 ----
-        sinr_threshold_db = 5.0  # 解调门限 5dB
-        is_connected = sinr_db > sinr_threshold_db
-
-        # 吞吐量
-        if is_connected:
-            throughput_mbps = self.channel_model.compute_capacity(sinr_db)
-        else:
-            throughput_mbps = 0.0
-
-        # ---- 计算奖励 ----
-        connectivity_reward = 1.0 if is_connected else 0.0
-        throughput_reward = min(throughput_mbps / 20.0, 1.0)  # 归一化，最大20Mbps
-        power_level = self.current_power_level / 4.0  # 归一化
-        energy_penalty = power_level * 0.1  # 功率越高惩罚越大
-
-        total_reward = (
-            self.cfg.WEIGHT_CONNECTIVITY * connectivity_reward
-            + self.cfg.WEIGHT_THROUGHPUT * throughput_reward
-            - self.cfg.WEIGHT_ENERGY * energy_penalty
-        )
-
-        # ---- 更新历史 ----
+        # ---- episode历史 ----
         self.history['sinr'].append(sinr_db)
         self.history['throughput'].append(throughput_mbps)
-        self.history['connectivity'].append(1.0 if is_connected else 0.0)
+        self.history['connectivity'].append(connectivity_reward)
         self.history['reward'].append(total_reward)
         self.history['channel'].append(self.current_channel)
         self.history['power'].append(self.current_power_dbm)
 
+        # ---- 时序推进 ----
+        self.prev_channel = self.current_channel
         self.step_count += 1
         done = self.step_count >= self.cfg.MAX_STEPS
 
-        obs0, obs1 = self._get_obs_agent0(), self._get_obs_agent1()
         info = {
             'sinr_db': sinr_db,
             'throughput_mbps': throughput_mbps,
@@ -551,49 +387,68 @@ class SatelliteCommEnv:
             'channel': self.current_channel,
             'power_dbm': self.current_power_dbm,
             'jam_type': self.current_jam_type,
-            'elevation_deg': loss_info['elevation_deg'],
+            'elevation_deg': self.loss_info['elevation_deg'] if self.in_coverage else 0.0,
+            'in_coverage': self.in_coverage,
+            'serving_sat': self.serving_sat,
+            'handover_count': self.handover_count,
         }
+        return self._get_obs_agent0(), self._get_obs_agent1(), total_reward, done, info
 
-        return obs0, obs1, total_reward, done, info
+    # ---------------------------- 内部方法 ----------------------------
+    def _update_satellite_positions(self):
+        """轨道运动：LEO约90分钟一圈，乘以仿真加速因子"""
+        orbital_period_s = 5400.0
+        angular_velocity = 2 * np.pi / orbital_period_s
+        self.sat_angles = (
+            self.sat_angles + angular_velocity * self.cfg.TIME_SLOT * self.cfg.TIME_ACCEL
+        ) % (2 * np.pi)
+
+    def _update_link_state(self):
+        """选择最高仰角卫星；无星达最低仰角则覆盖中断"""
+        best_el, best_sat, best_dist = -90.0, 0, 0.0
+        for i in range(self.cfg.NUM_SAT):
+            delta = self.sat_angles[i] - self.gs_angle
+            delta = (delta + np.pi) % (2 * np.pi) - np.pi  # 环绕到[-π,π]
+            el, dist = self.channel_model.elevation_and_distance(abs(delta))
+            if el > best_el:
+                best_el, best_sat, best_dist = el, i, dist
+        self.serving_sat = best_sat
+        self.in_coverage = best_el >= self.cfg.MIN_ELEVATION_DEG
+        self.loss_info = self.channel_model.compute_total_path_loss(best_el, best_dist)
+
+    def _estimate_channel_sinr(self) -> np.ndarray:
+        """基于实际缓存干扰谱估计各频点SINR（归一化到[-1,1]）"""
+        if self.in_coverage:
+            rx_signal = (self.current_power_dbm + self.cfg.ANTENNA_GAIN_TOTAL_DB
+                         - self.loss_info['total_loss_db'])
+        else:
+            rx_signal = -150.0
+        noise_linear = 10 ** (self.cfg.NOISE_POWER_DBM / 10)
+        est = np.zeros(self.cfg.NUM_CHANNELS, dtype=np.float32)
+        for ch in range(self.cfg.NUM_CHANNELS):
+            denom = 10 * np.log10(10 ** (self.current_interference[ch] / 10) + noise_linear)
+            est[ch] = np.clip((rx_signal - denom) / 30.0, -1.0, 1.0)
+        return est
 
     def _get_obs_agent0(self) -> np.ndarray:
         """
-        Agent 0 (跳频决策) 的观测空间:
-        - 当前信道one-hot编码 (10)
-        - 各信道SINR估计 (10)
-        - 干扰强度检测 (5)
-        - 历史跳频决策 (10)
-        - 信道质量历史 (10)
+        Agent 0 (跳频) 观测 [45维]:
+        当前信道one-hot(10) + 各频点SINR估计(10) + 干扰强度检测(5)
+        + 信道选择历史(10) + SINR历史(10)
         """
-        # 当前信道one-hot
         current_ch_onehot = np.zeros(self.cfg.NUM_CHANNELS, dtype=np.float32)
         current_ch_onehot[self.current_channel] = 1.0
 
-        # 估算各信道SINR（基于干扰模型）
-        channel_sinr = np.zeros(self.cfg.NUM_CHANNELS, dtype=np.float32)
-        for ch in range(self.cfg.NUM_CHANNELS):
-            interference = self.jamming_model.generate_interference(
-                self.current_jam_type, ch, self.current_power_level
-            )
-            total_int = self.jamming_model.get_total_interference_power(interference)
-            # 简化SINR估算
-            channel_sinr[ch] = (self.current_power_dbm - 100) - total_int  # 简化路径损耗
-            channel_sinr[ch] = np.clip(channel_sinr[ch] / 30, -1, 1)  # 归一化
+        channel_sinr = self._estimate_channel_sinr()
 
-        # 干扰强度检测（分5档）
-        interference_now = self.jamming_model.generate_interference(
-            self.current_jam_type, self.current_channel, self.current_power_level
-        )
-        max_jam = np.max(interference_now)
-        jam_level = np.digitize(max_jam, bins=[-150, -100, -50, 0, 20])
+        # 干扰强度分5档（基于实际干扰谱最大值）
+        max_jam = float(np.max(self.current_interference))
+        jam_level = int(np.digitize(max_jam, bins=[-140, -105, -95, -85]))
         jam_detection = np.zeros(5, dtype=np.float32)
         jam_detection[min(jam_level, 4)] = 1.0
 
-        # 历史信道选择
-        channel_history_norm = self.channel_history / self.cfg.NUM_CHANNELS
-
-        # 信道质量历史（SINR历史归一化）
-        snr_history_norm = (self.snr_history + 30) / 60  # [-30, 30] -> [0, 1]
+        channel_history_norm = self.channel_history.astype(np.float32) / self.cfg.NUM_CHANNELS
+        snr_history_norm = np.clip((self.snr_history + 30) / 60, 0.0, 1.0)
 
         return np.concatenate([
             current_ch_onehot,      # 10
@@ -605,73 +460,69 @@ class SatelliteCommEnv:
 
     def _get_obs_agent1(self) -> np.ndarray:
         """
-        Agent 1 (功率控制) 的观测空间:
-        - 当前功率等级 (5)
-        - SINR历史 (10)
-        - 功率余量约束 (5)
-        - 能耗历史 (10)
+        Agent 1 (功控) 观测 [30维]:
+        功率等级one-hot(5) + SINR历史(10) + 功率余量(5) + 能耗历史(10)
         """
-        # 当前功率等级one-hot
         power_onehot = np.zeros(len(self.cfg.POWER_LEVELS), dtype=np.float32)
         power_onehot[self.current_power_level] = 1.0
 
-        # SINR历史（与Agent0共享）
-        snr_history_norm = (self.snr_history + 30) / 60
+        snr_history_norm = np.clip((self.snr_history + 30) / 60, 0.0, 1.0)
 
-        # 功率余量约束（当前功率与最大功率的比例）
         power_margin = np.zeros(5, dtype=np.float32)
-        power_ratio = self.current_power_level / 4.0
-        margin_idx = int(power_ratio * 4)
+        margin_idx = int(self.current_power_level / (len(self.cfg.POWER_LEVELS) - 1) * 4)
         power_margin[min(margin_idx, 4)] = 1.0
 
-        # 能耗历史（归一化）- 处理初始为空的情况
-        power_history = list(self.history['power'][-10:]) if len(self.history['power']) > 0 else [30.0] * 10
-        while len(power_history) < 10:
-            power_history.insert(0, 30.0)
-        energy_history_norm = (np.array(power_history) - 10) / 40  # [10, 50] -> [0, 1]
+        energy_history_norm = np.clip((self.power_history - 10) / 40, 0.0, 1.0)
 
         return np.concatenate([
             power_onehot,           # 5
-            snr_history_norm,        # 10
+            snr_history_norm,       # 10
             power_margin,           # 5
             energy_history_norm,    # 10
         ]).astype(np.float32)
 
     @property
     def obs_dim_agent0(self) -> int:
-        """Agent 0观测维度: 10 + 10 + 5 + 10 + 10 = 45"""
+        """Agent 0观测维度: 10+10+5+10+10 = 45"""
         return 45
 
     @property
     def obs_dim_agent1(self) -> int:
-        """Agent 1观测维度: 5 + 10 + 5 + 10 = 30"""
+        """Agent 1观测维度: 5+10+5+10 = 30"""
         return 30
 
 
 # ================================ 调试测试 ==================================
 if __name__ == "__main__":
-    print("=" * 60)
-    print("卫星通信抗干扰仿真环境测试")
-    print("=" * 60)
+    print("=" * 70)
+    print("卫星通信抗干扰仿真环境测试 (v2)")
+    print("=" * 70)
 
     cfg = SystemConfig()
     env = SatelliteCommEnv(cfg, seed=42)
+    print(f"Agent0 观测维度: {env.obs_dim_agent0} (实际 {len(env._get_obs_agent0())})")
+    print(f"Agent1 观测维度: {env.obs_dim_agent1} (实际 {len(env._get_obs_agent1())})")
 
-    print(f"Agent 0 观测维度: {env.obs_dim_agent0}")
-    print(f"Agent 1 观测维度: {env.obs_dim_agent1}")
+    for step in range(20):
+        a0 = np.random.randint(0, cfg.NUM_CHANNELS)
+        a1 = np.random.randint(0, len(cfg.POWER_LEVELS))
+        obs0, obs1, r, done, info = env.step(a0, a1)
+        if step % 2 == 0:
+            print(
+                f"Step {step+1:3d} | 星={info['serving_sat']:2d} "
+                f"仰角={info['elevation_deg']:5.1f}° | 信道={info['channel']} "
+                f"功率={info['power_dbm']:.0f}dBm | SINR={info['sinr_db']:7.2f}dB | "
+                f"吞吐={info['throughput_mbps']:6.1f}Mbps | "
+                f"{'连通' if info['is_connected'] else '中断'} | {info['jam_type']}"
+            )
 
-    # 随机动作测试10步
-    for step in range(10):
-        action0 = np.random.randint(0, cfg.NUM_CHANNELS)
-        action1 = np.random.randint(0, len(cfg.POWER_LEVELS))
-        obs0, obs1, reward, done, info = env.step(action0, action1)
-        print(
-            f"Step {step+1:3d} | 信道={info['channel']:2d} | "
-            f"功率={info['power_dbm']:.0f}dBm | "
-            f"SINR={info['sinr_db']:6.2f}dB | "
-            f"吞吐={info['throughput_mbps']:5.2f}Mbps | "
-            f"连通={'是' if info['is_connected'] else '否'} | "
-            f"干扰类型={info['jam_type']}"
-        )
-
-    print("\n环境测试通过!")
+    # 长程统计：验证覆盖率与切星
+    env2 = SatelliteCommEnv(cfg, seed=7)
+    conn, cov = [], []
+    for _ in range(cfg.MAX_STEPS):
+        _, _, _, done, info = env2.step(
+            np.random.randint(0, cfg.NUM_CHANNELS), np.random.randint(0, 5))
+        conn.append(info['is_connected']); cov.append(info['in_coverage'])
+    print(f"\n[200步随机策略] 覆盖率={np.mean(cov):.1%} 连通率={np.mean(conn):.1%} "
+          f"切星次数={info['handover_count']}")
+    print("环境测试通过!")

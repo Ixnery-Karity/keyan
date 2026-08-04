@@ -7,16 +7,25 @@
 """
 
 import os
+import re
 import json
 import glob
 import numpy as np
 
 
-def load_all_seeds(outputs_dir: str) -> dict:
-    """读取所有 seed_*/ 目录的评估与摘要数据"""
+def load_all_seeds(outputs_dir: str, ablation: bool = False) -> dict:
+    """读取 seed_*/ 目录数据
+
+    ablation=False: 只取纯种子目录 seed_N (主方法多种子汇总)
+    ablation=True:  只取消融目录 seed_N_<mode>
+    """
     runs = {}
     for d in sorted(glob.glob(os.path.join(outputs_dir, "seed_*"))):
-        seed = os.path.basename(d).replace("seed_", "")
+        name = os.path.basename(d)
+        is_pure = re.fullmatch(r"seed_\d+", name) is not None
+        if ablation == is_pure:
+            continue
+        seed = name.replace("seed_", "")
         eval_path = os.path.join(d, "baseline_evaluation.json")
         summary_path = os.path.join(d, "performance_summary.json")
         if not (os.path.exists(eval_path) and os.path.exists(summary_path)):
@@ -100,21 +109,53 @@ def plot_aggregate(agg: dict, outputs_dir: str):
     print(f"\n汇总对比图已保存: {path}")
 
 
+def print_ablation(runs: dict, ablation_runs: dict):
+    """消融对比: 完整方法 vs 无预训练 vs 单智能体 (取 MADQN 策略的评估结果)"""
+    if not ablation_runs:
+        return None
+    print("\n===== 消融实验对比 (MADQN评估指标) =====")
+    rows = {}
+    full_reward = [np.mean(r["evaluation"]["MADQN(本文)"]["avg_reward"]) for r in runs.values()]
+    rows["完整方法(多种子)"] = {
+        "avg_reward": float(np.mean(full_reward)),
+        "connectivity_rate": float(np.mean(
+            [np.mean(r["evaluation"]["MADQN(本文)"]["connectivity_rate"]) for r in runs.values()])),
+        "best_reward": float(np.mean([r["summary"]["best_reward"] for r in runs.values()])),
+    }
+    for name, r in ablation_runs.items():
+        ev = r["evaluation"]["MADQN(本文)"]
+        rows[name] = {
+            "avg_reward": float(np.mean(ev["avg_reward"])),
+            "connectivity_rate": float(np.mean(ev["connectivity_rate"])),
+            "best_reward": float(r["summary"]["best_reward"]),
+        }
+    for name, d in rows.items():
+        print(f"  {name:20s} | 评估奖励={d['avg_reward']:.3f} | "
+              f"连通率={d['connectivity_rate']:.1%} | 训练最优奖励={d['best_reward']:.3f}")
+    return rows
+
+
 def main():
     outputs_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "outputs")
-    runs = load_all_seeds(outputs_dir)
+    runs = load_all_seeds(outputs_dir, ablation=False)
     if not runs:
         print("未找到任何 seed_*/ 实验数据，请先运行 python train.py <seed>")
         return
 
-    print(f"已加载 {len(runs)} 个种子: {', '.join(runs.keys())}")
+    print(f"已加载 {len(runs)} 个主实验种子: {', '.join(runs.keys())}")
     agg = aggregate(runs)
     print_table(agg, len(runs))
     plot_aggregate(agg, outputs_dir)
 
+    ablation_runs = load_all_seeds(outputs_dir, ablation=True)
+    if ablation_runs:
+        print(f"已加载 {len(ablation_runs)} 个消融实验: {', '.join(ablation_runs.keys())}")
+    ablation = print_ablation(runs, ablation_runs)
+
     out_path = os.path.join(outputs_dir, "aggregate_results.json")
     with open(out_path, "w", encoding="utf-8") as f:
-        json.dump({"num_seeds": len(runs), "seeds": list(runs.keys()), "aggregate": agg},
+        json.dump({"num_seeds": len(runs), "seeds": list(runs.keys()),
+                   "aggregate": agg, "ablation": ablation},
                   f, ensure_ascii=False, indent=2)
     print(f"汇总数据已保存: {out_path}")
 

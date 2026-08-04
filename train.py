@@ -43,7 +43,9 @@ TRAIN_CONFIG = {
     # 探索参数
     "epsilon_start": 1.0,
     "epsilon_end": 0.05,
-    "epsilon_decay": 0.995,
+    # v3: 0.995→0.9999。ε按训练步衰减(每ep约200步), 0.995下第3个ep就降到0.05,
+    # 探索过早停止导致跨种子方差大; 0.9999下ε在约第150ep(全程一半)降到0.05
+    "epsilon_decay": 0.9999,
 
     # 日志与保存
     "log_interval": 10,
@@ -414,10 +416,6 @@ def train_main(seed: int = None, mode: str = "full"):
         tcfg["seed"] = seed
     if mode == "nopretrain":
         tcfg["pretrain_episodes"] = 0
-    elif mode == "tuned":
-        # 调优: 放缓探索衰减 + 延长训练, 提升跨种子收敛稳定性
-        tcfg["epsilon_decay"] = 0.998
-        tcfg["train_episodes"] = 500
 
     # ---- 初始化 ----
     set_seed(tcfg["seed"])

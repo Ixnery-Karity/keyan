@@ -6,21 +6,28 @@
 
 ```
 proj/
-├── environment.py     # 仿真环境: 链路预算、轨道几何、干扰模型 (v2 重写)
-├── madqn_agent.py     # 纯NumPy DQN 智能体 + 启发式预训练模块
-├── train.py           # 训练主程序 + 真实基线评估 + 绘图
-├── requirements.txt   # 依赖 (numpy, matplotlib)
+├── environment.py         # 仿真环境: 链路预算、轨道几何、干扰模型 (v2 重写)
+├── madqn_agent.py         # 纯NumPy DQN 智能体 + 启发式预训练模块
+├── train.py               # 训练主程序 + 真实基线评估 + 绘图
+├── aggregate_results.py   # 多种子结果汇总 (均值±标准差表格 + 论文主图)
+├── requirements.txt       # 依赖 (numpy, matplotlib)
 ├── .gitignore
-└── outputs/           # 训练产物 (模型/日志/图表, git 忽略)
+└── outputs/               # 实验数据 (git 忽略)
+    ├── seed_42/           # 每个训练种子一个目录: 模型/日志/图表
+    ├── seed_1/ ...
+    ├── aggregate_results.json          # 跨种子汇总数据
+    └── aggregate_baseline_comparison.png
 ```
 
 ## 运行方式
 
 ```bash
 pip install -r requirements.txt
-python environment.py    # 环境自检 (20步演示 + 200步覆盖统计)
-python madqn_agent.py    # 智能体模块自检
-python train.py          # 完整训练 (预训练50轮 + 正式300轮 + 基线评估 + 出图)
+python environment.py        # 环境自检 (20步演示 + 200步覆盖统计)
+python madqn_agent.py        # 智能体模块自检
+python train.py              # 默认种子42训练 → outputs/seed_42/
+python train.py 1            # 指定种子训练 → outputs/seed_1/
+python aggregate_results.py  # 汇总所有 seed_*/ 结果 (论文数据)
 ```
 
 ## v2 相对原始版本的修复清单

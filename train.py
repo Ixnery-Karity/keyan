@@ -376,14 +376,24 @@ def generate_plots(train_log: dict, output_dir: str, eval_results: dict = None):
         print(f"图4已保存: fig4_baseline_comparison.png (真实评估数据)")
 
 
-def train_main():
-    """主训练函数"""
+def train_main(seed: int = None):
+    """主训练函数
+
+    Args:
+        seed: 可选，覆盖默认随机种子；实验数据输出到 outputs/seed_{seed}/
+    """
     cfg = SystemConfig()
     tcfg = TRAIN_CONFIG
+    if seed is not None:
+        tcfg["seed"] = seed
 
     # ---- 初始化 ----
     set_seed(tcfg["seed"])
-    output_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), tcfg["output_dir"])
+    output_dir = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        tcfg["output_dir"],
+        f"seed_{tcfg['seed']}",
+    )
     os.makedirs(output_dir, exist_ok=True)
     print(f"输出目录: {output_dir}")
 
@@ -508,7 +518,8 @@ def train_main():
 
 
 if __name__ == "__main__":
-    train_log, summary = train_main()
+    cli_seed = int(sys.argv[1]) if len(sys.argv) > 1 else None
+    train_log, summary = train_main(seed=cli_seed)
     print("\n" + "=" * 50)
     print("实验结果摘要")
     print("=" * 50)

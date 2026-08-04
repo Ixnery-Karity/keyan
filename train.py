@@ -376,28 +376,59 @@ def generate_plots(train_log: dict, output_dir: str, eval_results: dict = None):
         print(f"图4已保存: fig4_baseline_comparison.png (真实评估数据)")
 
 
-def train_main(seed: int = None):
+class FixedActionAgent:
+    """单智能体消融用: 功率固定档位的哑智能体 (不学习)"""
+
+    def __init__(self, action: int):
+        self.action = action
+        self.epsilon = 0.0
+
+    def select_action(self, obs):
+        return self.action
+
+    def store_experience(self, *args, **kwargs):
+        pass
+
+    def train(self):
+        return None
+
+    def save(self, path):
+        pass
+
+    def load(self, path):
+        pass
+
+
+def train_main(seed: int = None, mode: str = "full"):
     """主训练函数
 
     Args:
-        seed: 可选，覆盖默认随机种子；实验数据输出到 outputs/seed_{seed}/
+        seed: 可选，覆盖默认随机种子
+        mode: "full" 完整方法 | "nopretrain" 消融-无预训练 |
+              "single" 消融-单智能体(仅跳频, 功率固定最大档)
+        实验数据输出到 outputs/seed_{seed}[_{mode}]/
     """
     cfg = SystemConfig()
-    tcfg = TRAIN_CONFIG
+    tcfg = dict(TRAIN_CONFIG)
     if seed is not None:
         tcfg["seed"] = seed
+    if mode == "nopretrain":
+        tcfg["pretrain_episodes"] = 0
 
     # ---- 初始化 ----
     set_seed(tcfg["seed"])
+    dir_name = f"seed_{tcfg['seed']}" + ("" if mode == "full" else f"_{mode}")
     output_dir = os.path.join(
         os.path.dirname(os.path.abspath(__file__)),
         tcfg["output_dir"],
-        f"seed_{tcfg['seed']}",
+        dir_name,
     )
     os.makedirs(output_dir, exist_ok=True)
-    print(f"输出目录: {output_dir}")
+    print(f"输出目录: {output_dir} (模式: {mode})")
 
     env, agent0, agent1 = make_env_and_agents(cfg, tcfg)
+    if mode == "single":
+        agent1 = FixedActionAgent(len(cfg.POWER_LEVELS) - 1)  # 功率固定最大档
 
     print("\n" + "=" * 70)
     print("  基于MADQN的卫星通信智能抗干扰方案 - 训练")
@@ -412,18 +443,22 @@ def train_main(seed: int = None):
     print(f"  干扰类型:        {cfg.JAMMING_TYPES}")
     print("=" * 70)
 
-    # ============ Phase 1: 数字孪生预训练 ============
-    print("\n[Phase 1] 数字孪生预训练...")
-    pretrainer = DigitalTwinPretrainer(
-        agent0, agent1,
-        cfg.NUM_CHANNELS,
-        len(cfg.POWER_LEVELS)
-    )
-    pretrain_rewards, pretrain_connectivity = pretrainer.pretrain(
-        env,
-        num_episodes=tcfg["pretrain_episodes"],
-        steps_per_ep=min(100, tcfg["max_steps_per_episode"]),
-    )
+    # ============ Phase 1: 启发式演示预训练 ============
+    if tcfg["pretrain_episodes"] > 0:
+        print("\n[Phase 1] 启发式演示预训练...")
+        pretrainer = DigitalTwinPretrainer(
+            agent0, agent1,
+            cfg.NUM_CHANNELS,
+            len(cfg.POWER_LEVELS)
+        )
+        pretrain_rewards, pretrain_connectivity = pretrainer.pretrain(
+            env,
+            num_episodes=tcfg["pretrain_episodes"],
+            steps_per_ep=min(100, tcfg["max_steps_per_episode"]),
+        )
+    else:
+        print("\n[Phase 1] 跳过预训练 (消融模式)")
+        pretrain_rewards, pretrain_connectivity = [], []
 
     # ============ Phase 2: 正式训练 ============
     print("\n[Phase 2] 开始正式训练...")
@@ -519,7 +554,8 @@ def train_main(seed: int = None):
 
 if __name__ == "__main__":
     cli_seed = int(sys.argv[1]) if len(sys.argv) > 1 else None
-    train_log, summary = train_main(seed=cli_seed)
+    cli_mode = sys.argv[2] if len(sys.argv) > 2 else "full"
+    train_log, summary = train_main(seed=cli_seed, mode=cli_mode)
     print("\n" + "=" * 50)
     print("实验结果摘要")
     print("=" * 50)

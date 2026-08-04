@@ -414,6 +414,10 @@ def train_main(seed: int = None, mode: str = "full"):
         tcfg["seed"] = seed
     if mode == "nopretrain":
         tcfg["pretrain_episodes"] = 0
+    elif mode == "tuned":
+        # 调优: 放缓探索衰减 + 延长训练, 提升跨种子收敛稳定性
+        tcfg["epsilon_decay"] = 0.998
+        tcfg["train_episodes"] = 500
 
     # ---- 初始化 ----
     set_seed(tcfg["seed"])

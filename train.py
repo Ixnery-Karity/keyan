@@ -29,7 +29,9 @@ from madqn_agent import MADQNAgent, DigitalTwinPretrainer
 TRAIN_CONFIG = {
     # 训练规模
     "pretrain_episodes": 50,        # 预训练轮数
-    "train_episodes": 300,          # 正式训练轮数
+    # v4: 300→600。v3中ε到ep150才降至0.05, 利用阶段只剩一半,
+    # MADQN(0.415)未收敛到启发式水平(0.461); 翻倍轮数保证充分利用
+    "train_episodes": 600,          # 正式训练轮数
     "max_steps_per_episode": 200,   # 每episode最大步数
 
     # 网络参数

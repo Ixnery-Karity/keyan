@@ -446,8 +446,9 @@ class DigitalTwinPretrainer:
         for ep in range(num_episodes):
             ep_data = self.generate_synthetic_episode(env, steps_per_ep)
 
-            # 训练
-            train_steps = min(10, max(1, len(ep_data["rewards"]) // 10))
+            # 训练 (v4: 10→50步/ep。原每ep仅10次梯度更新、全程共500步,
+            # 对5000条演示经验利用严重不足, 导致消融显示预训练无贡献)
+            train_steps = 50
             for _ in range(train_steps):
                 self.agent0.train()
                 self.agent1.train()

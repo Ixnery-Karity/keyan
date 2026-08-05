@@ -487,7 +487,7 @@ def train_main(seed: int = None, mode: str = "full"):
         stats["episode"] = ep
         train_log["episodes"].append(stats)
 
-        # 日志打印
+        # 日志打印 + 实时进度文件 (供 monitor.py 监控)
         if ep % tcfg["log_interval"] == 0:
             elapsed = time.time() - start_time
             print(
@@ -497,8 +497,17 @@ def train_main(seed: int = None, mode: str = "full"):
                 f"连通率={stats['connectivity_rate']:.1%} | "
                 f"吞吐={stats['avg_throughput']:.2f}Mbps | "
                 f"ε={stats['epsilon']:.3f} | "
-                f"耗时={elapsed:.0f}s"
+                f"耗时={elapsed:.0f}s",
+                flush=True,
             )
+            progress_path = os.path.join(output_dir, "progress.csv")
+            write_header = not os.path.exists(progress_path)
+            with open(progress_path, "a", encoding="utf-8") as pf:
+                if write_header:
+                    pf.write("episode,total_episodes,avg_reward,avg_sinr,connectivity_rate,avg_throughput,epsilon,elapsed_s\n")
+                pf.write(f"{ep},{tcfg['train_episodes']},{stats['avg_reward']:.4f},"
+                         f"{stats['avg_sinr']:.2f},{stats['connectivity_rate']:.4f},"
+                         f"{stats['avg_throughput']:.2f},{stats['epsilon']:.4f},{elapsed:.0f}\n")
 
         # 保存最优模型
         if stats['avg_reward'] > best_reward:
